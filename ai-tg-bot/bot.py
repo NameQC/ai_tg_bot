@@ -1,10 +1,12 @@
 """AI Telegram Bot —— 支持对话列表、开启新对话、切换/重命名/删除/清空对话。"""
 from __future__ import annotations
 
+import html
 import logging
 import math
 import re
 import sys
+import time
 from functools import wraps
 from typing import Awaitable, Callable
 
@@ -50,6 +52,8 @@ BACK_KEYBOARD = ReplyKeyboardMarkup(
     is_persistent=True,
 )
 NAV_MAX = 40  # 界面浏览栈最大长度
+KEYBOARD_HINT = "👇 主菜单 / 返回"
+KEYBOARD_LAST_CHECK: dict[tuple[int, int], float] = {}  # 键盘自检节流（10 分钟一次）
 
 # 只记录「机器人信息界面」，AI 回答和确认提示一律不入栈
 VIEW_SCREENS = {
@@ -198,6 +202,16 @@ def requires_auth(func):
         if not is_allowed(update.effective_user.id, context):
             await deny_access(update, context)
             return
+        # 常驻键盘自愈：承载键盘的提示消息被删掉后，数据库里仍记着旧 ID，
+        # 定期探测一次，消息不在就重发，键盘自动回来
+        pair = (update.effective_chat.id, update.effective_user.id)
+        now = time.monotonic()
+        if now - KEYBOARD_LAST_CHECK.get(pair, 0) > 600:
+            KEYBOARD_LAST_CHECK[pair] = now
+            try:
+                await ensure_keyboard(update)
+            except Exception as exc:  # 自检失败不能影响正常功能
+                logger.debug("键盘自检跳过：%s", exc)
         return await func(update, context)
 
     return wrapper
@@ -491,16 +505,30 @@ async def go_back(update: Update, context: ContextTypes.DEFAULT_TYPE, home: bool
     context.user_data["at_screen"] = True
 
 
-async def ensure_keyboard(update: Update) -> None:
-    """保留一条携带常驻键盘的短提示消息，键盘才不会在客户端消失。"""
+async def ensure_keyboard(update: Update, force: bool = False) -> None:
+    """保留一条携带常驻键盘的短提示；提示被删时自动重建，键盘才不会消失。"""
     bot, chat_id = update.get_bot(), update.effective_chat.id
     user_id = update.effective_user.id
     key = ui_key(chat_id, user_id, "keyboard")
-    if ui_get(key):
-        return  # 已有提示消息，is_persistent 键盘仍在，不重复发送
+    saved = ui_get(key)
+    if saved and not force:
+        try:
+            await bot.edit_message_text(chat_id=chat_id, message_id=saved, text=KEYBOARD_HINT)
+        except BadRequest as exc:
+            # 内容没变也会报这个，说明消息确实还在
+            if "Message is not modified" not in str(exc):
+                saved = None
+        except Exception:
+            saved = None
+        if saved:
+            return
+    if saved:
+        await safe_delete(bot, chat_id, saved)
+        if _STORE:
+            _STORE.clear_ui_ids(key)
     msg = await bot.send_message(
         chat_id=chat_id,
-        text="👇 主菜单 / 返回",
+        text=KEYBOARD_HINT,
         reply_markup=BACK_KEYBOARD,
     )
     ui_set(key, msg.message_id)
@@ -519,6 +547,8 @@ BOT_COMMANDS = [
     BotCommand("delete", "删除当前对话"),
     BotCommand("cleanup", "清理空对话"),
     BotCommand("clean", "清空聊天窗口显示（不动记录）"),
+    BotCommand("copy", "生成点击即复制的等宽文本"),
+    BotCommand("kb", "恢复主菜单/返回按钮"),
     BotCommand("users", "用户管理（仅主人）"),
     BotCommand("myid", "查看我的 ID"),
     BotCommand("cancel", "取消当前输入"),
@@ -602,6 +632,9 @@ HELP_TEXT = (
     "• /delete：删除当前对话\n"
     "• /cleanup：一键清理所有 0 条消息的空对话\n"
     "• /clean：清空聊天窗口显示（只清屏幕，不删数据库里的对话记录）\n"
+    "• /copy 内容：生成等宽可点击复制的文本；不带内容则复制上一条 AI 回答\n"
+    "• 让 AI 只把某部分变成等宽：直接说「把命令部分用等宽/可复制格式给我」即可\n"
+    "• /kb：恢复下方的「主菜单 / 返回」按钮（删掉「👇」提示后用）\n"
     "• /model：切换可用模型（在 .env 的 MODELS 配置）\n"
     "• /users：用户管理，添加/删除授权 ID（仅主人）\n"
     "• /myid：查看自己的 Telegram ID\n"
@@ -622,13 +655,20 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     user_id = update.effective_user.id
     store.ensure_active(user_id)
     push_screen(context, "menu")
-    await ensure_keyboard(update)
+    await ensure_keyboard(update, force=True)  # /start 永远重建，键盘丢了发一次就能恢复
     await reply_panel(
         update,
         menu_text(user_id, store, config),
         reply_markup=main_menu_markup(user_id, store, config),
         parse_mode="Markdown",
     )
+
+
+@requires_auth
+async def cmd_keyboard(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """强制重建常驻键盘：不小心删掉「👇 主菜单 / 返回」提示后发这个即可。"""
+    await ensure_keyboard(update, force=True)
+    await reply_panel(update, "✅ 已恢复「主菜单 / 返回」按钮。")
 
 
 async def cmd_myid(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1000,12 +1040,89 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         await show(query, "未识别的操作。", main_menu_markup(user_id, store, config))
 
 
+# ---------- 等宽可复制文本 ----------
+
+
+@requires_auth
+async def cmd_copy(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/copy 内容：发一条等宽消息（点一下即复制）；不带内容则复制最近一条 AI 回答。
+
+    不依赖 AI 输出 Markdown，直接用 Telegram 的 HTML <code>/<pre> 实体，
+    内容做 HTML 转义，任何字符都不会导致解析失败。
+    """
+    import html
+
+    raw = update.message.text or ""
+    parts = raw.split(None, 1)
+    text = parts[1] if len(parts) > 1 else ""
+    if not text.strip():
+        store = get_store(context)
+        conv_id = store.ensure_active(update.effective_user.id)
+        messages = store.get_all_messages(conv_id)
+        text = next(
+            (m["content"] for m in reversed(messages) if m["role"] == "assistant"),
+            "",
+        )
+    if not text.strip():
+        await reply_panel(
+            update,
+            "用法：`/copy 要复制的内容`\n"
+            "不带内容时，会把上一条 AI 回答重新发成等宽可复制的消息。",
+            parse_mode="Markdown",
+        )
+        return
+
+    tag = "pre" if "\n" in text else "code"
+    for chunk in split_text(text, 3500):
+        await update.message.reply_text(
+            f"<{tag}>{html.escape(chunk, quote=False)}</{tag}>",
+            parse_mode="HTML",
+        )
+    context.user_data["at_screen"] = False
+
+
 # ---------- 普通消息 ----------
 
+FORMAT_HINT = (
+    "\n\n【输出格式约定】当用户要求「等宽 / 可复制 / 代码格式」，或指定回复中某一部分要等宽时，"
+    "只用英文单反引号 ` 把那一部分内容包起来；要整段可复制就用三个反引号代码块。"
+    "其余文字正常书写，不要在等宽片段外再加引号或多余说明。"
+    "用户没有提等宽要求时正常回答，不要主动加反引号。"
+)
+
+CODE_TOKEN = re.compile(r"```(?:[\w.+-]*)\n?([\s\S]*?)```|`([^`\n]+)`")
+
+
+def _plain_to_html(text: str) -> str:
+    """普通文字：先转义再还原加粗/斜体，任何字符都不会让 HTML 解析失败。"""
+    escaped = html.escape(text, quote=False)
+    escaped = re.sub(r"\*\*([^*\n]+)\*\*", lambda m: f"<b>{m.group(1)}</b>", escaped)
+    escaped = re.sub(r"(?<!\*)\*([^*\n]+)\*(?!\*)", lambda m: f"<i>{m.group(1)}</i>", escaped)
+    return escaped
+
+
+def render_ai_html(text: str) -> str:
+    """把 AI 回复里的反引号片段转成 Telegram 等宽实体，其余部分正常显示。
+
+    旧版 Markdown 只要混入一个不配对的符号就会整段 400 并降级为纯文本，
+    反引号于是变成可见字符。这里主动生成 HTML 标签，永远不会解析失败。
+    """
+    out, pos = [], 0
+    for match in CODE_TOKEN.finditer(text):
+        out.append(_plain_to_html(text[pos:match.start()]))
+        if match.group(1) is not None:  # 三反引号代码块
+            out.append("<pre>" + html.escape(match.group(1).strip("\n"), quote=False) + "</pre>")
+        else:  # 单反引号行内等宽
+            out.append("<code>" + html.escape(match.group(2), quote=False) + "</code>")
+        pos = match.end()
+    out.append(_plain_to_html(text[pos:]))
+    return "".join(out)
+
+
 async def send_answer(text: str, reply: Callable[[str], Awaitable]) -> None:
-    for chunk in split_text(text):
+    for chunk in split_text(text, 3500):
         try:
-            await reply(chunk, parse_mode="Markdown")
+            await reply(render_ai_html(chunk), parse_mode="HTML")
         except BadRequest:
             await reply(chunk)
 
@@ -1079,7 +1196,7 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     await update.effective_chat.send_action(ChatAction.TYPING)
 
     history = store.get_messages(conv_id, config.max_history)
-    messages = [{"role": "system", "content": config.system_prompt}] + [
+    messages = [{"role": "system", "content": config.system_prompt + FORMAT_HINT}] + [
         {"role": item["role"], "content": item["content"]} for item in history
     ]
     model = store.get_model(user_id, config.deepseek_model)
@@ -1141,6 +1258,8 @@ def main() -> None:
     application.add_handler(CommandHandler("clean", cmd_clean))
     application.add_handler(CommandHandler("model", cmd_model))
     application.add_handler(CommandHandler("cancel", cmd_cancel))
+    application.add_handler(CommandHandler("copy", cmd_copy))
+    application.add_handler(CommandHandler("kb", cmd_keyboard))
     application.add_handler(CallbackQueryHandler(on_callback))
     application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_message))
 
