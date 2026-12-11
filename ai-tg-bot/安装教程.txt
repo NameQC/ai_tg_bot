@@ -1,0 +1,8 @@
+只要三步：
+
+1. FinalShell 里把本机整个 ai-tg-bot 文件夹拖到服务器的 /opt/ 下（左边本地文件，右边服务器文件，直接拖）。
+
+2. 终端执行：
+
+cd /opt/ai-tg-bot
+bash install.sh
