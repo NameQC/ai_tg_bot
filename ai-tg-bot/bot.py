@@ -1201,13 +1201,32 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     ]
     model = store.get_model(user_id, config.deepseek_model)
 
+    answer, note, error_text = "", "", ""
     try:
         answer = await client.chat(messages, model=model)
     except DeepSeekError as exc:
-        answer = f"⚠️ {exc}"
+        error_text = f"⚠️ {exc}"
+        # 当前模型持续繁忙时，自动改用 .env 里 MODELS 的其它模型再试一次
+        if exc.retryable:
+            for alt in config.models:
+                if alt == model:
+                    continue
+                try:
+                    answer = await client.chat(messages, model=alt)
+                    note = f"（当前模型繁忙，本次已临时改用 {alt}）\n\n"
+                    break
+                except DeepSeekError:
+                    continue
 
-    store.add_message(conv_id, "assistant", answer)
-    await send_answer(answer, update.message.reply_text)
+    if not answer:
+        # 错误提示只发给用户，不写进对话历史，避免污染后续上下文
+        await send_answer(error_text, update.message.reply_text)
+        context.user_data["at_screen"] = False
+        return
+
+    text_out = note + answer
+    store.add_message(conv_id, "assistant", text_out)
+    await send_answer(text_out, update.message.reply_text)
     context.user_data["at_screen"] = False  # AI 回答不入导航栈
 
 
